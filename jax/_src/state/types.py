@@ -30,7 +30,7 @@ from jax._src import pretty_printer as pp
 from jax._src import traceback_util
 from jax._src import tree
 from jax._src import tree_util
-from jax._src.tree_util import tracing_registry, _registry, _RegistryEntry
+from jax._src.tree_util import tracing_registry
 from jax._src.typing import Array
 from jax._src.util import safe_map, safe_zip
 import numpy as np
@@ -424,6 +424,10 @@ class TransformedRef:
     from jax._src.state.primitives import ref_get  # pyrefly: ignore[missing-import]
     return ref_get(self, idx)
 
+  def addupdate(self, value, idx=()):
+    from jax._src.state.primitives import ref_addupdate  # pyrefly: ignore[missing-import]
+    ref_addupdate(self, idx, value)
+
   @property
   def memory_space(self):
     if not hasattr(self.type, "memory_space"):
@@ -454,11 +458,8 @@ core.pytype_aval_mappings[TransformedRef] = disallow_transformed_ref_avals
 # We register the TransformedRefs with the tracing registry here, but not other
 # registries. This allows us to treat TransformedRefs as pytree nodes
 # internally, but as leaves in user code.
-unflatten_func = lambda meta, data: TransformedRef(*data)
-flatten_func = lambda x: ((x.ref, x.transforms), None)
 tracing_registry.register_dataclass_node(TransformedRef,
                                          ["ref", "transforms"], [])
-_registry[TransformedRef] = _RegistryEntry(flatten_func, unflatten_func)
 
 
 def transform_type(
@@ -537,7 +538,7 @@ class AbstractRef(core.AbstractValue):
   ndim = property(lambda self: len(self.shape))
   size = property(lambda self: math.prod(self.shape))
 
-  def _len(self, ignored_tracer) -> int:
+  def _len(self, ignored_tracer, /) -> int:
     try:
       return self.shape[0]
     except IndexError as err:

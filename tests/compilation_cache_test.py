@@ -142,13 +142,16 @@ class CompilationCacheTestCase(jtu.JaxTestCase):
 )
 class CompilationCacheTest(CompilationCacheTestCase):
   def setUp(self):
-    super().setUp()
+    # Skip before calling the base setUp, which replaces the compilation cache
+    # object. If setUp raises, tearDown does not run, so the cache would never
+    # be reset.
     supported_platforms = ["tpu", "gpu", "cpu"]
 
     if not jtu.test_device_matches(supported_platforms):
       raise SkipTest(
           "serialize executable only works on " + ",".join(supported_platforms)
       )
+    super().setUp()
 
   def test_get_no_executable(self):
     computation = jax.jit(lambda x, y: x + y).lower(1, 1).compiler_ir()
@@ -242,8 +245,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
     self.assertEqual(count_cache_items(), 2)
     # TODO: create a test for calling pmap with the same input more than once
 
-  def test_pmap_with_consts(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_pmap_with_consts(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43], dtype=np.int32)
     clear_cache()
     f = pmap(lambda x: x - lax.psum(x, "i") + const[0], axis_name="i")
@@ -253,7 +262,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143], dtype=np.int32)  # another const
     f1 = pmap(lambda x: x - lax.psum(x, "i") + const1[0], axis_name="i")
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(lambda: f1(x),
                            lowering=1,
                            compilation_after_persistent_cache_miss=expected_compilations)
@@ -286,8 +295,14 @@ class CompilationCacheTest(CompilationCacheTestCase):
       f(x, x + 1)
       self.assertEqual(count_cache_items(), 2)
 
-  def test_jit_with_constants(self):
-    self.enter_context(config.embedded_constants_max_bytes(4))
+  @parameterized.named_parameters(
+      dict(testcase_name=f'hoist_{hoist}',
+           hoist=hoist)
+      for hoist in (True, False)
+  )
+  def test_jit_with_constants(self, hoist):
+    self.enter_context(
+        config.embedded_constants_max_bytes(0 if hoist else -1))
     const = jnp.array([42, 43])  #  A distinctive shape
     clear_cache()
     f = jit(lambda x: x * const[0])
@@ -296,7 +311,7 @@ class CompilationCacheTest(CompilationCacheTestCase):
 
     const1 = jnp.array([142, 143])  # The closed over const can be different
     f1 = jit(lambda x: x * const1[0])
-    expected_compilations = 0 if config.use_simplified_jaxpr_constants.value else 1
+    expected_compilations = 0 if hoist else 1
     self.assertCacheMisses(
         lambda: f1(3), lowering=1,
         compilation_after_persistent_cache_miss=expected_compilations)
@@ -800,6 +815,61 @@ class CompilationCacheTest(CompilationCacheTestCase):
       with config.compilation_cache_check_contents(True):
         cache, _ = cc.get_file_cache(cache_dir)
         self.assertIsInstance(cache, cc.VerificationCache)
+
+  @parameterized.named_parameters(
+      ("unsupported_serialization", "tpu", False, "pjrt_ifrt"),
+      ("unsupported_runtime", "tpu", True, "unsupported_runtime"),
+      ("unsupported_platform", "other", True, "pjrt_ifrt"),
+  )
+  def test_is_cache_used_per_backend(
+      self,
+      unsupported_platform,
+      supports_executable_serialization,
+      runtime_type,
+  ):
+    supported_backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    unsupported_backend = mock.Mock(
+        platform=unsupported_platform,
+        supports_executable_serialization=supports_executable_serialization,
+        runtime_type=runtime_type,
+    )
+    with mock.patch.object(
+        cc, "_UNSUPPORTED_RUNTIMES", {"unsupported_runtime"}
+    ):
+      # Supported backend first must not latch cache use for unsupported ones.
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+
+      # Unsupported backend first must not latch cache off for supported ones.
+      cc.reset_cache()
+      before_count = _counts["/jax/compilation_cache/tasks_using_cache"]
+      self.assertFalse(cc.is_cache_used(unsupported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+      self.assertTrue(cc.is_cache_used(supported_backend))
+      self.assertEqual(
+          _counts["/jax/compilation_cache/tasks_using_cache"], before_count + 1
+      )
+
+  def test_is_cache_used_dynamic_disable(self):
+    backend = mock.Mock(
+        platform="cpu",
+        supports_executable_serialization=True,
+        runtime_type="pjrt_ifrt",
+    )
+    self.assertTrue(cc.is_cache_used(backend))
+    with config.enable_compilation_cache(False):
+      self.assertFalse(cc.is_cache_used(backend))
+    self.assertTrue(cc.is_cache_used(backend))
 
 
 @jtu.with_config(

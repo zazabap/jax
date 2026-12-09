@@ -27,6 +27,7 @@ import logging
 from typing import Any, TypedDict
 
 from jax._src import api
+from jax._src import cloud_tpu_init
 from jax._src import config
 from jax._src import core
 from jax._src import dispatch
@@ -71,6 +72,7 @@ ir_version_override: Callable[[], int | None] | None = None
 #
 # We should also add a TODO to remove the conditional one month later.
 # TODO(slebedev): Bump to 19 after 2026-11-21.
+# TODO(praveenbatra): Bump to 21 after 2026-12-30.
 _FWD_COMPAT_VERSION = 15
 def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
   backend = ctx.module_context.get_backend(optional=True)
@@ -78,6 +80,8 @@ def get_ir_version(ctx: mlir.LoweringRuleContext) -> int | None:
     return _FWD_COMPAT_VERSION
   if ir_version_override is not None:
     return ir_version_override()
+  if not cloud_tpu_init.is_libtpu_at_least("0.0.54"):
+    return 20
   return None
 
 
@@ -358,11 +362,6 @@ class CustomCallBackendConfig:
             "backend_opt_level": self.opt_level.value
         }
       config.write(_compact_json_object(**sparse_core_config))
-    if self.device_type is not None:
-      config.write(b', "device_type": ')
-      config.write(
-          ('"DEVICE_TYPE_' + self.device_type.upper() + '"').encode("ascii")
-      )
     if self.vmem_limit_bytes is not None:
       config.write(
           b', "scoped_memory_configs": [{"memory_space":1, "offset": 0,'
@@ -1031,7 +1030,7 @@ def lowered_as_tpu_kernel(
     # We hardcode a specific version both here and below, since this path is
     # only used by some internal tests that don't need serialization, but we do
     # need a concrete version on the module.
-    current_ir_version = 20
+    current_ir_version = 21
     try:
       pipeline = PassManager.parse(
           "builtin.module(mosaic-serde{serialize=true"
